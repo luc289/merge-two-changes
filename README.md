@@ -60,5 +60,3 @@ Les environnements `dev` et `prod` sont créés automatiquement au premier run.
 
 - Les déploiements sont simulés : démarrage du service et sonde `/health` sur le runner.
 - Le merge est fait par `GITHUB_TOKEN`, qui ne déclenche pas l'événement `push` : le job Automerge lance donc `deploy.yml` lui-même. Un merge manuel déclenche Deploy par `push`, et le type est alors recalculé depuis la PR du commit.
-# merge-two-changes
-Démo : PR classée PATCH / RELEASE / DOC, 2 changements ServiceNow DevOps (merge puis déploiement), exit gate sur l'approbation
