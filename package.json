@@ -1,0 +1,16 @@
+{
+  "name": "merge-two-changes",
+  "version": "1.0.0",
+  "description": "Démo : PR classée PATCH / RELEASE / DOC, changement ServiceNow avant le merge puis avant le déploiement",
+  "main": "src/server.js",
+  "private": true,
+  "files": ["src"],
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
