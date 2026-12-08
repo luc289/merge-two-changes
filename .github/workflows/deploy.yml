@@ -189,7 +189,7 @@ jobs:
   exit-gate:
     name: Exit gate
     needs: [resolve, deploy-dev, change-deploy-patch, change-deploy-release]
-    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.type != 'DOC' }}
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.type != 'DOC' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
