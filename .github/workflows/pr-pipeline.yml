@@ -1,0 +1,265 @@
+name: PR pipeline
+
+# Pipeline d'une pull request vers main :
+#   Classify (PATCH | RELEASE | DOC) → Build → Test → changement « merge » → Exit gate → Automerge
+#
+# Exit gate : exige que ServiceNow ait répondu « approuvé » à l'action de changement
+# (réponse déjà reçue pendant l'attente, pas de nouvel appel). Sinon il échoue,
+# le merge n'a pas lieu et une issue « [ALERTE] » est ouverte.
+#
+# Changement 1 (juste avant le merge), action ServiceNow/servicenow-devops-change :
+#   PATCH   → job « Change merge PATCH »    → modèle DevOps Simplified
+#   RELEASE → job « Change merge RELEASE »  → modèle DevOps (ITIL normal, complexe)
+#   DOC     → pas de changement, merge direct
+# Le modèle se règle côté ServiceNow sur l'étape de pipeline du même nom
+# (DevOps > Pipelines > luc289/merge-two-changes/PR pipeline > Steps).
+#
+# Après le merge, Automerge lance deploy.yml (workflow_dispatch) qui porte le
+# changement 2 (déploiement). Un merge fait avec GITHUB_TOKEN ne déclenche pas
+# l'événement push : d'où le lancement explicite.
+#
+# Configuration (Settings > Secrets and variables > Actions) :
+#   Variable SN_DEVOPS_USER            utilisateur d'intégration ServiceNow (rôle sn_devops.integration)
+#   Secret   SN_DEVOPS_PASSWORD        mot de passe de cet utilisateur
+#   Variable SN_INSTANCE_URL           https://<instance>.service-now.com
+#   Variable SN_ORCHESTRATION_TOOL_ID  sys_id de l'outil GitHub (sn_devops_tool)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-pipeline-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  classify:
+    name: Classify
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    outputs:
+      type: ${{ steps.classify.outputs.type }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Classer la PR (PATCH / RELEASE / DOC)
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TYPE=$(bash scripts/classify.sh "${{ github.event.pull_request.number }}")
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Classification : \`$TYPE\`"
+            case "$TYPE" in
+              PATCH)   echo "Changement merge : modèle **DevOps Simplified**, puis changement de déploiement." ;;
+              RELEASE) echo "Changement merge : modèle **DevOps** (complexe), puis changement de déploiement." ;;
+              DOC)     echo "Documentation seule : merge automatique, ni changement ni déploiement." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build
+    needs: classify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Vérification syntaxique
+        run: for f in src/*.js; do node --check "$f"; done
+      - name: Paquet
+        run: npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: "*.tgz"
+
+  test:
+    name: Test
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Tests (rapport JUnit)
+        run: |
+          mkdir -p test-results
+          node --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=test-results/junit.xml \
+            test/*.test.js
+      # Résultats envoyés à ServiceNow DevOps (alimente les politiques d'approbation).
+      # job-name doit être identique au nom affiché du job (« Test »).
+      - name: ServiceNow DevOps Unit Test Results
+        if: always()
+        uses: ServiceNow/servicenow-devops-test-report@v7.1.0
+        with:
+          devops-integration-user-name: ${{ vars.SN_DEVOPS_USER }}
+          devops-integration-user-password: ${{ secrets.SN_DEVOPS_PASSWORD }}
+          instance-url: ${{ vars.SN_INSTANCE_URL }}
+          tool-id: ${{ vars.SN_ORCHESTRATION_TOOL_ID }}
+          context-github: ${{ toJSON(github) }}
+          job-name: "Test"
+          xml-report-filename: test-results
+
+  # Changement 1, voie PATCH : modèle DevOps Simplified.
+  change-merge-patch:
+    name: Change merge PATCH
+    needs: [classify, test]
+    if: ${{ needs.classify.outputs.type == 'PATCH' }}
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.change.outputs.change-request-number }}
+      approval: ${{ steps.result.outputs.approval }}
+    steps:
+      - name: Créer le changement de merge et attendre l'approbation
+        id: change
+        # L'action ne réussit que si ServiceNow répond « approuvé » ; on garde la main
+        # pour que l'Exit gate tranche et alerte en cas de refus ou d'expiration.
+        continue-on-error: true
+        uses: ServiceNow/servicenow-devops-change@v7.1.0
+        with:
+          devops-integration-user-name: ${{ vars.SN_DEVOPS_USER }}
+          devops-integration-user-password: ${{ secrets.SN_DEVOPS_PASSWORD }}
+          instance-url: ${{ vars.SN_INSTANCE_URL }}
+          tool-id: ${{ vars.SN_ORCHESTRATION_TOOL_ID }}
+          context-github: ${{ toJSON(github) }}
+          job-name: "Change merge PATCH"
+          change-request: >-
+            {"setCloseCode":"true","autoCloseChange":true,"attributes":{
+            "short_description":"merge-two-changes : merge PATCH de la PR #${{ github.event.pull_request.number }}",
+            "description":"Changement 1/2 (merge) créé par le pipeline PR (run ${{ github.run_id }}). PR : ${{ github.event.pull_request.html_url }}",
+            "implementation_plan":"Merge squash automatique de la PR par le job Automerge.",
+            "backout_plan":"Revert du commit de merge sur main.",
+            "test_plan":"Build et tests unitaires (jobs Build et Test)."}}
+          interval: "100"
+          timeout: "21600"
+          changeCreationTimeOut: "21600"
+          abortOnChangeCreationFailure: true
+          abortOnChangeStepTimeout: true
+      - name: Réponse ServiceNow
+        id: result
+        env:
+          OUTCOME: ${{ steps.change.outcome }}
+          CHG: ${{ steps.change.outputs.change-request-number }}
+        run: |
+          if [ "$OUTCOME" = success ] && [ -n "$CHG" ]; then APPROVAL=approved; else APPROVAL=not_approved; fi
+          echo "approval=$APPROVAL" >> "$GITHUB_OUTPUT"
+          echo "### Changement merge PATCH : ${CHG:-aucun} — $APPROVAL (réponse ServiceNow : $OUTCOME)" >> "$GITHUB_STEP_SUMMARY"
+
+  # Changement 1, voie RELEASE : modèle DevOps (complexe).
+  change-merge-release:
+    name: Change merge RELEASE
+    needs: [classify, test]
+    if: ${{ needs.classify.outputs.type == 'RELEASE' }}
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.change.outputs.change-request-number }}
+      approval: ${{ steps.result.outputs.approval }}
+    steps:
+      - name: Créer le changement de merge et attendre l'approbation
+        id: change
+        # L'action ne réussit que si ServiceNow répond « approuvé » ; on garde la main
+        # pour que l'Exit gate tranche et alerte en cas de refus ou d'expiration.
+        continue-on-error: true
+        uses: ServiceNow/servicenow-devops-change@v7.1.0
+        with:
+          devops-integration-user-name: ${{ vars.SN_DEVOPS_USER }}
+          devops-integration-user-password: ${{ secrets.SN_DEVOPS_PASSWORD }}
+          instance-url: ${{ vars.SN_INSTANCE_URL }}
+          tool-id: ${{ vars.SN_ORCHESTRATION_TOOL_ID }}
+          context-github: ${{ toJSON(github) }}
+          job-name: "Change merge RELEASE"
+          change-request: >-
+            {"setCloseCode":"true","autoCloseChange":true,"attributes":{
+            "short_description":"merge-two-changes : merge RELEASE de la PR #${{ github.event.pull_request.number }}",
+            "description":"Changement 1/2 (merge) créé par le pipeline PR (run ${{ github.run_id }}). PR : ${{ github.event.pull_request.html_url }}",
+            "implementation_plan":"Merge squash automatique de la PR par le job Automerge.",
+            "backout_plan":"Revert du commit de merge sur main.",
+            "test_plan":"Build et tests unitaires (jobs Build et Test)."}}
+          interval: "100"
+          timeout: "21600"
+          changeCreationTimeOut: "21600"
+          abortOnChangeCreationFailure: true
+          abortOnChangeStepTimeout: true
+      - name: Réponse ServiceNow
+        id: result
+        env:
+          OUTCOME: ${{ steps.change.outcome }}
+          CHG: ${{ steps.change.outputs.change-request-number }}
+        run: |
+          if [ "$OUTCOME" = success ] && [ -n "$CHG" ]; then APPROVAL=approved; else APPROVAL=not_approved; fi
+          echo "approval=$APPROVAL" >> "$GITHUB_OUTPUT"
+          echo "### Changement merge RELEASE : ${CHG:-aucun} — $APPROVAL (réponse ServiceNow : $OUTCOME)" >> "$GITHUB_STEP_SUMMARY"
+
+  # Gate de sortie : rien n'est fusionné sans changement ServiceNow approuvé.
+  # Tourne même si un job précédent a échoué, pour lever l'alerte dans tous les cas.
+  # DOC est la seule voie sans changement (par conception).
+  exit-gate:
+    name: Exit gate
+    needs: [classify, build, test, change-merge-patch, change-merge-release]
+    if: ${{ always() && needs.classify.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      TYPE: ${{ needs.classify.outputs.type }}
+      CHG: ${{ needs.change-merge-patch.outputs.number || needs.change-merge-release.outputs.number }}
+      APPROVAL: ${{ needs.change-merge-patch.outputs.approval || needs.change-merge-release.outputs.approval }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vérifier que ServiceNow a approuvé le changement de merge
+        id: gate
+        env:
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          if [ "$BUILD" != success ] || [ "$TEST" != success ]; then
+            echo "reason=Build ($BUILD) ou Test ($TEST) en échec." >> "$GITHUB_OUTPUT"
+            echo "::error title=Exit gate::Build ($BUILD) ou Test ($TEST) en échec."; exit 1
+          fi
+          bash scripts/exit-gate.sh
+      - name: Alerte (gate bloqué)
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REASON: ${{ steps.gate.outputs.reason }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "[ALERTE] Exit gate bloqué — PR #${{ github.event.pull_request.number }} ($TYPE)" \
+            --body "$(printf '%s\n\n- PR : %s\n- Type : %s\n- Changement : %s\n- Run : %s\n\nLe merge a été bloqué : aucun changement ServiceNow approuvé.' \
+              "${REASON:-Motif inconnu}" "${{ github.event.pull_request.html_url }}" "$TYPE" "${CHG:-aucun}" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
+
+  automerge:
+    name: Automerge
+    needs: [classify, exit-gate]
+    if: ${{ !cancelled() && needs.exit-gate.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      TYPE: ${{ needs.classify.outputs.type }}
+    steps:
+      - name: Merge (squash) du commit validé
+        run: |
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch \
+            --match-head-commit "${{ github.event.pull_request.head.sha }}"
+          echo "### PR #$PR fusionnée ($TYPE)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Lancer le déploiement (changement 2)
+        if: ${{ env.TYPE != 'DOC' }}
+        run: |
+          gh workflow run deploy.yml --repo "$GITHUB_REPOSITORY" --ref main -f type="$TYPE" -f pr="$PR"
+          echo "Déploiement lancé (workflow Deploy, type $TYPE)." >> "$GITHUB_STEP_SUMMARY"
