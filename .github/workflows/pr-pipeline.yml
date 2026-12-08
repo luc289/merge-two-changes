@@ -200,12 +200,12 @@ jobs:
           echo "### Changement merge RELEASE : ${CHG:-aucun} — $APPROVAL (réponse ServiceNow : $OUTCOME)" >> "$GITHUB_STEP_SUMMARY"
 
   # Gate de sortie : rien n'est fusionné sans changement ServiceNow approuvé.
-  # Tourne même si un job précédent a échoué, pour lever l'alerte dans tous les cas.
+  # Tourne même si un job précédent a échoué, pour lever l'alerte dans tous les cas, sauf si le run est annulé.
   # DOC est la seule voie sans changement (par conception).
   exit-gate:
     name: Exit gate
     needs: [classify, build, test, change-merge-patch, change-merge-release]
-    if: ${{ always() && needs.classify.result == 'success' }}
+    if: ${{ !cancelled() && needs.classify.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
