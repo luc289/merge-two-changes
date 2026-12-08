@@ -1,0 +1,240 @@
+name: Deploy
+
+# Pipeline de déploiement, après le merge :
+#   Resolve → Build → Deploy dev → changement « deploy » → Exit gate → Deploy prod
+#
+# Changement 2 (déploiement), action ServiceNow/servicenow-devops-change :
+#   PATCH   → job « Change deploy PATCH »    → modèle DevOps Simplified
+#   RELEASE → job « Change deploy RELEASE »  → modèle DevOps (complexe)
+#   DOC     → rien n'est déployé
+#
+# Exit gate : la prod n'est déployée que si ServiceNow a répondu « approuvé »
+# à l'action de changement (réponse déjà reçue, pas de nouvel appel). Sinon le
+# pipeline échoue et une issue « [ALERTE] » est ouverte.
+#
+# Déclenchement :
+#   - workflow_dispatch, lancé par le job Automerge du pipeline PR (type + PR fournis) ;
+#   - push sur main pour un merge manuel : le type est recalculé depuis la PR du commit.
+on:
+  workflow_dispatch:
+    inputs:
+      type:
+        description: "Type de la PR fusionnée"
+        type: choice
+        options: [PATCH, RELEASE, DOC]
+        required: true
+      pr:
+        description: "Numéro de la PR fusionnée"
+        required: true
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve
+    runs-on: ubuntu-latest
+    outputs:
+      type: ${{ steps.r.outputs.type }}
+      pr: ${{ steps.r.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Type et PR du déploiement
+        id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TYPE: ${{ inputs.type }}
+          IN_PR: ${{ inputs.pr }}
+        run: |
+          if [ -n "$IN_TYPE" ]; then
+            TYPE="$IN_TYPE"; PR="$IN_PR"
+          else
+            PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty')
+            # Commit poussé hors PR (ex. initialisation du dépôt) : rien à déployer.
+            if [ -n "$PR" ]; then TYPE=$(bash scripts/classify.sh "$PR"); else TYPE=DOC; PR=""; fi
+          fi
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          echo "### Déploiement $TYPE (PR #${PR:-?})" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build
+    needs: resolve
+    if: ${{ needs.resolve.outputs.type != 'DOC' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm test
+      - run: npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: "*.tgz"
+
+  deploy-dev:
+    name: Deploy dev
+    needs: build
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Déploiement simulé + sonde /health
+        run: |
+          PORT=3000 node src/server.js & sleep 2
+          curl --fail --silent http://127.0.0.1:3000/health
+
+  # Changement 2, voie PATCH : modèle DevOps Simplified.
+  change-deploy-patch:
+    name: Change deploy PATCH
+    needs: [resolve, deploy-dev]
+    if: ${{ needs.resolve.outputs.type == 'PATCH' }}
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.change.outputs.change-request-number }}
+      approval: ${{ steps.result.outputs.approval }}
+    steps:
+      - name: Créer le changement de déploiement et attendre l'approbation
+        id: change
+        # L'action ne réussit que si ServiceNow répond « approuvé » ; on garde la main
+        # pour que l'Exit gate tranche et alerte en cas de refus ou d'expiration.
+        continue-on-error: true
+        uses: ServiceNow/servicenow-devops-change@v7.1.0
+        with:
+          devops-integration-user-name: ${{ vars.SN_DEVOPS_USER }}
+          devops-integration-user-password: ${{ secrets.SN_DEVOPS_PASSWORD }}
+          instance-url: ${{ vars.SN_INSTANCE_URL }}
+          tool-id: ${{ vars.SN_ORCHESTRATION_TOOL_ID }}
+          context-github: ${{ toJSON(github) }}
+          job-name: "Change deploy PATCH"
+          change-request: >-
+            {"setCloseCode":"true","autoCloseChange":true,"attributes":{
+            "short_description":"merge-two-changes : déploiement PATCH en production (PR #${{ needs.resolve.outputs.pr }})",
+            "description":"Changement 2/2 (déploiement) créé par le workflow Deploy (run ${{ github.run_id }}), commit ${{ github.sha }}.",
+            "implementation_plan":"Déploiement automatisé par le job Deploy prod.",
+            "backout_plan":"Redéploiement de la version précédente (revert sur main puis relance de Deploy).",
+            "test_plan":"Tests unitaires (Build) et sonde /health en dev."}}
+          interval: "100"
+          timeout: "21600"
+          changeCreationTimeOut: "21600"
+          abortOnChangeCreationFailure: true
+          abortOnChangeStepTimeout: true
+      - name: Réponse ServiceNow
+        id: result
+        env:
+          OUTCOME: ${{ steps.change.outcome }}
+          CHG: ${{ steps.change.outputs.change-request-number }}
+        run: |
+          if [ "$OUTCOME" = success ] && [ -n "$CHG" ]; then APPROVAL=approved; else APPROVAL=not_approved; fi
+          echo "approval=$APPROVAL" >> "$GITHUB_OUTPUT"
+          echo "### Changement deploy PATCH : ${CHG:-aucun} — $APPROVAL (réponse ServiceNow : $OUTCOME)" >> "$GITHUB_STEP_SUMMARY"
+
+  # Changement 2, voie RELEASE : modèle DevOps (complexe).
+  change-deploy-release:
+    name: Change deploy RELEASE
+    needs: [resolve, deploy-dev]
+    if: ${{ needs.resolve.outputs.type == 'RELEASE' }}
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.change.outputs.change-request-number }}
+      approval: ${{ steps.result.outputs.approval }}
+    steps:
+      - name: Créer le changement de déploiement et attendre l'approbation
+        id: change
+        # L'action ne réussit que si ServiceNow répond « approuvé » ; on garde la main
+        # pour que l'Exit gate tranche et alerte en cas de refus ou d'expiration.
+        continue-on-error: true
+        uses: ServiceNow/servicenow-devops-change@v7.1.0
+        with:
+          devops-integration-user-name: ${{ vars.SN_DEVOPS_USER }}
+          devops-integration-user-password: ${{ secrets.SN_DEVOPS_PASSWORD }}
+          instance-url: ${{ vars.SN_INSTANCE_URL }}
+          tool-id: ${{ vars.SN_ORCHESTRATION_TOOL_ID }}
+          context-github: ${{ toJSON(github) }}
+          job-name: "Change deploy RELEASE"
+          change-request: >-
+            {"setCloseCode":"true","autoCloseChange":true,"attributes":{
+            "short_description":"merge-two-changes : déploiement RELEASE en production (PR #${{ needs.resolve.outputs.pr }})",
+            "description":"Changement 2/2 (déploiement) créé par le workflow Deploy (run ${{ github.run_id }}), commit ${{ github.sha }}.",
+            "implementation_plan":"Déploiement automatisé par le job Deploy prod.",
+            "backout_plan":"Redéploiement de la version précédente (revert sur main puis relance de Deploy).",
+            "test_plan":"Tests unitaires (Build) et sonde /health en dev."}}
+          interval: "100"
+          timeout: "21600"
+          changeCreationTimeOut: "21600"
+          abortOnChangeCreationFailure: true
+          abortOnChangeStepTimeout: true
+      - name: Réponse ServiceNow
+        id: result
+        env:
+          OUTCOME: ${{ steps.change.outcome }}
+          CHG: ${{ steps.change.outputs.change-request-number }}
+        run: |
+          if [ "$OUTCOME" = success ] && [ -n "$CHG" ]; then APPROVAL=approved; else APPROVAL=not_approved; fi
+          echo "approval=$APPROVAL" >> "$GITHUB_OUTPUT"
+          echo "### Changement deploy RELEASE : ${CHG:-aucun} — $APPROVAL (réponse ServiceNow : $OUTCOME)" >> "$GITHUB_STEP_SUMMARY"
+
+  exit-gate:
+    name: Exit gate
+    needs: [resolve, deploy-dev, change-deploy-patch, change-deploy-release]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.type != 'DOC' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      TYPE: ${{ needs.resolve.outputs.type }}
+      PR: ${{ needs.resolve.outputs.pr }}
+      CHG: ${{ needs.change-deploy-patch.outputs.number || needs.change-deploy-release.outputs.number }}
+      APPROVAL: ${{ needs.change-deploy-patch.outputs.approval || needs.change-deploy-release.outputs.approval }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vérifier que ServiceNow a approuvé le changement de déploiement
+        id: gate
+        env:
+          DEV: ${{ needs.deploy-dev.result }}
+        run: |
+          if [ "$DEV" != success ]; then
+            echo "reason=Deploy dev en échec ($DEV)." >> "$GITHUB_OUTPUT"
+            echo "::error title=Exit gate::Deploy dev en échec ($DEV)."; exit 1
+          fi
+          bash scripts/exit-gate.sh
+      - name: Alerte (gate bloqué)
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REASON: ${{ steps.gate.outputs.reason }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "[ALERTE] Exit gate bloqué — déploiement $TYPE (PR #${PR:-?})" \
+            --body "$(printf '%s\n\n- Type : %s\n- PR : #%s\n- Commit : %s\n- Changement : %s\n- Run : %s\n\nLa production n a pas été déployée : aucun changement ServiceNow approuvé.' \
+              "${REASON:-Motif inconnu}" "$TYPE" "${PR:-?}" "$GITHUB_SHA" "${CHG:-aucun}" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
+
+  deploy-prod:
+    name: Deploy prod
+    needs: exit-gate
+    if: ${{ !cancelled() && needs.exit-gate.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Déploiement simulé + sonde /health
+        run: |
+          PORT=3000 node src/server.js & sleep 2
+          curl --fail --silent http://127.0.0.1:3000/health
